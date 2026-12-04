@@ -102,6 +102,7 @@
             background: #1a1a1a;
             padding: 15px;
             margin: 10px;
+            margin-top: calc(58px + env(safe-area-inset-top));
             border-radius: 12px;
             box-shadow: 0 4px 10px rgba(0, 0, 0, 0.5);
             display: none;
@@ -174,10 +175,14 @@
             flex-shrink: 0;
             min-height: 42px;
             margin-bottom: 2px;
+            padding-right: 50px;
         }
 
         .lite-menu-trigger {
-            flex: 0 0 42px;
+            position: fixed;
+            top: max(8px, env(safe-area-inset-top));
+            right: max(8px, env(safe-area-inset-right));
+            z-index: 1001;
             width: 42px;
             height: 42px;
             min-height: 42px;
@@ -432,6 +437,8 @@
     </div>
 
     <div id="appInterface" style="display: none; flex-direction: column; height: 100%;">
+        <button id="liteMenuButton" class="lite-menu-trigger" onclick="toggleLiteMenu()"
+            aria-label="Otwórz menu pilota" aria-expanded="false">☰</button>
         <div id="tabOrders" class="panel">
             <div id="ordersListRemote" style="text-align: left;">
                 <div style="text-align: center; color: #aaa; padding: 20px;">⏳ Czekam na zamówienia...</div>
@@ -454,8 +461,6 @@
         <div class="status-display" id="mainStatusScreen">
             <div class="pilot-header">
                 <div id="uiMode" class="mode-label">Inicjalizacja...</div>
-                <button id="liteMenuButton" class="lite-menu-trigger" onclick="toggleLiteMenu()"
-                    aria-label="Otwórz menu pilota" aria-expanded="false">☰</button>
             </div>
             <div id="uiMainDisplay" class="big-number">-</div>
             <div id="uiSubDisplay" class="huge-title">Czekam na dane</div>
@@ -607,6 +612,8 @@
         let controlsLocked = false;
         let currentTrackIdentity = null;
         let progressSnapshot = null;
+        let playbackProgressIdentity = null, lastPlaybackProgressAt = 0, playbackWasPlaying = false;
+        let lastPlaybackProgressPosition = null, lastPlaybackProgressDuration = null, lastStallPromptAt = 0;
         let seekDragIdentity = null, pendingSeekTs = null, seekTimeout = null;
         let timedSeconds = 2.5, pendingTimedTs = null, timedTimeout = null;
         let pendingSeekPosition = null, pendingSeekIdentity = null;
@@ -905,13 +912,20 @@
                 if (!currentTrackIdentity || typeof isPlaying !== 'boolean') return;
                 value = { ...currentTrackIdentity, desiredPlaying: !isPlaying };
             }
+            if (action === 'reload_current') {
+                if (!currentTrackIdentity || currentTrackIdentity.mode !== 'konkurs' ||
+                    currentModeInternal !== 'konkurs' || isPlaying !== true ||
+                    !Number.isFinite(value && value.position) || value.position < 0 || value.position > 1) return;
+                value = { ...currentTrackIdentity, position: value.position };
+            }
             if (action === 'timed_play') {
                 if (!currentTrackIdentity || isPlaying !== false || controlsLocked || pendingTimedTs !== null) return;
                 value = { ...currentTrackIdentity, seconds: timedSeconds };
             }
 
             const buttonsIds = ['btnPrev', 'btnPlay', 'btnTimed', 'btnNext', 'btnClose', 'btnPrevK', 'btnPlayK', 'btnTimedK', 'btnNextK'];
-            if (action === 'prev' || action === 'next' || action === 'play' || action === 'timed_play' || action === 'close') {
+            if (action === 'prev' || action === 'next' || action === 'play' || action === 'timed_play' ||
+                action === 'close' || action === 'reload_current') {
                 controlsLocked = true;
                 buttonsIds.forEach(id => { const btn = document.getElementById(id); if (btn) btn.disabled = true; });
             }
@@ -936,6 +950,10 @@
             if (action === 'prev' || action === 'next' || action === 'play_order') {
                 waitingForSongChange = true; lastSongName = uiSub.textContent;
                 clearTimeout(unlockTimeout); unlockTimeout = setTimeout(() => { waitingForSongChange = false; unlockButtons(); }, 4000);
+            } else if (action === 'reload_current') {
+                waitingForSongChange = false;
+                clearTimeout(unlockTimeout);
+                unlockTimeout = setTimeout(unlockButtons, 20000);
             } else {
                 waitingForSongChange = false; clearTimeout(unlockTimeout); unlockTimeout = setTimeout(unlockButtons, 1500);
             }
@@ -947,6 +965,9 @@
                     clearTimeout(timedTimeout);
                     pendingTimedTs = null;
                     document.getElementById('seekStatus').textContent = 'Nie udało się wysłać polecenia odtwarzania czasowego.';
+                    unlockButtons();
+                } else if (action === 'reload_current') {
+                    document.getElementById('seekStatus').textContent = 'Nie udało się wysłać prośby o odświeżenie utworu.';
                     unlockButtons();
                 }
             });
@@ -1017,6 +1038,7 @@
                 ? { current: progress.current, duration: progress.duration, playing: data.currentPlaying,
                     updatedAt: progress.capturedAt }
                 : null;
+            updatePlaybackStallWatch(data);
             if (pendingSeekTs !== null && data.seekResult && data.seekResult.ts === pendingSeekTs) {
                 clearTimeout(seekTimeout);
                 if (data.seekResult.ok && pendingSeekPosition !== null && pendingSeekIdentity &&
@@ -1047,7 +1069,69 @@
             renderMediaProgress();
         }
 
+        function updatePlaybackStallWatch(data) {
+            if (data.mode !== 'konkurs' || !currentTrackIdentity || data.currentPlaying === false) {
+                playbackProgressIdentity = null;
+                lastPlaybackProgressAt = 0;
+                playbackWasPlaying = false;
+                lastPlaybackProgressPosition = null;
+                lastPlaybackProgressDuration = null;
+                lastStallPromptAt = 0;
+                return;
+            }
+
+            const identity = `${currentTrackIdentity.tabId}:${currentTrackIdentity.url}`;
+            if (playbackProgressIdentity !== identity) {
+                if (data.currentPlaying !== true) {
+                    playbackProgressIdentity = null;
+                    playbackWasPlaying = false;
+                    lastPlaybackProgressPosition = null;
+                    lastPlaybackProgressDuration = null;
+                    lastStallPromptAt = 0;
+                    return;
+                }
+                playbackProgressIdentity = identity;
+                lastPlaybackProgressAt = Date.now();
+                playbackWasPlaying = true;
+                lastPlaybackProgressPosition = null;
+                lastPlaybackProgressDuration = null;
+                lastStallPromptAt = 0;
+            }
+            if (data.currentPlaying === true) playbackWasPlaying = true;
+            if (!playbackWasPlaying) return;
+            const progress = data.currentProgress;
+            if (!progress || !Number.isFinite(progress.current) ||
+                !Number.isFinite(progress.duration) || progress.duration <= 0) return;
+            if (lastPlaybackProgressPosition === null ||
+                Math.abs(progress.current - lastPlaybackProgressPosition) >= 0.25) {
+                lastPlaybackProgressAt = Date.now();
+                lastPlaybackProgressPosition = progress.current;
+                lastPlaybackProgressDuration = progress.duration;
+                lastStallPromptAt = 0;
+            }
+        }
+
+        function maybePromptRefreshStalledSong() {
+            if (currentModeInternal !== 'konkurs' || !currentTrackIdentity ||
+                currentTrackIdentity.mode !== 'konkurs' ||
+                (isPlaying !== true && !(isPlaying === null && playbackWasPlaying)) ||
+                playbackProgressIdentity !== `${currentTrackIdentity.tabId}:${currentTrackIdentity.url}` ||
+                Date.now() - lastPlaybackProgressAt < 5000 ||
+                (lastStallPromptAt && Date.now() - lastStallPromptAt < 30000)) return;
+
+            lastStallPromptAt = Date.now();
+            if (!window.confirm('Piosenka nie odpowiada. Odświeżyć kartę i wznowić odtwarzanie?')) return;
+            const duration = lastPlaybackProgressDuration ||
+                (progressSnapshot && progressSnapshot.duration);
+            const current = lastPlaybackProgressPosition ??
+                (progressSnapshot && progressSnapshot.current);
+            const position = Number.isFinite(current) && Number.isFinite(duration) && duration > 0
+                ? current / duration : 0;
+            sendCmd('reload_current', { position: Math.max(0, Math.min(1, position)) });
+        }
+
         function renderMediaProgress() {
+            maybePromptRefreshStalledSong();
             const bar = document.getElementById('mediaProgressBar');
             const text = document.getElementById('mediaProgressText');
             const rawAge = progressSnapshot ? Date.now() - progressSnapshot.updatedAt : Infinity;
